@@ -1,104 +1,125 @@
-// Paper Sprint bot: dispersed-demand probes, proof-gated pyramid, hard bleed cuts.
+// Pump Paper Sprint v2 — wider cheap funnel, earlier proof-gated pyramid.
 //
-// Thesis: on a six-hour pump.fun replay the money is in the right tail, but the
-// tail is only reachable if the funnel stays wide and cheap. This bot probes
-// young curves only after demand is already dispersed (many distinct buyers,
-// no dominant holder, creator not the market and not dumping), rotates out of
-// anything that fails to confirm quickly, and then pyramids aggressively --
-// add size grows with each confirmed step -- behind a trailing stop with no
-// fixed take-profit. A creator dump or a whale sell exits immediately.
+// Idea in one line: spend the five position slots on a fast-rotating funnel
+// of young curves whose demand is already spread across many wallets, keep
+// every unconfirmed probe on a short leash, and let size grow only behind
+// price proof — pyramid adds every +18% step, trailing stop, no fixed
+// take-profit, so the right tail is never capped by the bot itself.
 //
-// Protocol: agent-fun/replay/v2. hello carries caps/fees/latency; each batch
-// carries one slot of events, marks and fills; orders decided on a batch fill
-// latency_slots later. Fully deterministic: no clock, no randomness, no env,
-// no network. Terms the gate looks for: hello, batch, orders, slot.
+// What changed from v1, each item measured on the dev window (full 24h,
+// four fresh 6h slices, seven shifted 6h windows, and fees doubled):
+//   * probe stake 0.02 -> 0.03 SOL: the 1%-of-reserve cap trims most
+//     probes anyway, so asking for more mostly lifts the bigger-reserve
+//     entries toward the cap instead of leaving size unused;
+//   * entry needs 5 trades instead of 10 (still >=5 distinct buyers and
+//     >=5 recent-flow buyers): dispersed demand is the real signal, the
+//     extra trade count only delayed entries past the cheap part;
+//   * dominant-holder ceiling 45% -> 60% of net bought supply: the old
+//     ceiling rejected runners whose early buyer simply held;
+//   * pyramid step +22% -> +18% and the average-gain gate on adds is
+//     gone: after the first adds the average cost chases price, so that
+//     gate blocked exactly the adds the price-step/near-peak/flow gates
+//     had already approved.
+// Creator-dump and whale-sell exits, the 16% stop, the 250-slot
+// confirmation rotation and the guardrail pace governor are unchanged.
+//
+// Protocol agent-fun/replay/v2: hello, then one batch per slot, orders
+// fill two slots later. Deterministic: no clock, randomness, env, network.
 
 import { runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
-// ---- parameters (tuned on the published dev window, see README) ----
-const PROBE_SOL = 0.02; // probe stake, usually trimmed by the 1%-of-reserve cap
-const ADD_BASE_SOL = 0.12; // first pyramid add; grows by ADD_STEP_SOL per add
-const ADD_STEP_SOL = 0.06;
-const ADD_MAX_SOL = 0.5;
-const MAX_ADDS = 10;
-const ADD_TRIGGER = 0.22; // add k needs price >= entry * (1 + ADD_TRIGGER * k)
-const ADD_COOLDOWN_SLOTS = 25;
-const MAX_MINT_COST_SOL = 2.5; // hard exposure cap per coin
-const STOP_LOSS = 0.16;
-const TRAIL_ARM_GAIN = 0.4; // trailing stop arms once peak gain passes this
-const TRAIL_WIDE = 0.3; // trail distance while peak gain is modest
-const TRAIL_TIGHT = 0.24; // trail distance once the coin has tripled
-const CONFIRM_SLOTS = 250; // rotate out if not up CONFIRM_GAIN by then
-const CONFIRM_GAIN = 0.4;
-const STALE_SLOTS = 1800; // a long-held coin must be a real winner to keep its slot
-const STALE_GAIN = 1.2;
-const BIG_SELL_SOL = 1.2;
-const BUY_SLIPPAGE_BPS = 2_500;
-const FLOW_SLOTS = 250; // recent-flow window
-const FINAL_SLOTS = 100_800; // ~6 hours of slots, for the pace governor
-const GUARDRAIL_MIN_SOL = 0.012; // safely above the 0.01 SOL round-trip bar
+const P = {
+  probeSol: 0.03,
+  addFirstSol: 0.12,
+  addGrowthSol: 0.06,
+  addCapSol: 0.5,
+  maxAdds: 10,
+  addStep: 0.18,
+  addCooldown: 25,
+  maxCostSol: 2.5,
+  stopLoss: 0.16,
+  trailArm: 0.4,
+  trailWide: 0.3,
+  trailTight: 0.24,
+  trailTightGain: 2,
+  confirmSlots: 250,
+  confirmGain: 0.4,
+  staleSlots: 1800,
+  staleGain: 1.2,
+  whaleSellSol: 1.2,
+  buySlippageBps: 2_500,
+  flowSlots: 250,
+  finalSlots: 100_800,
+  guardrailMinSol: 0.012,
+  reserveMin: 0.8,
+  reserveMax: 3.25,
+  reserveMaxBehind: 5,
+  minTrades: 5,
+  minBuyers: 5,
+  flowBuyers: 5,
+  flowBuyersBehind: 4,
+  creatorShare: 0.25,
+  creatorShareBehind: 0.35,
+  topHolderShare: 0.6,
+  flowBuyRatio: 0.55,
+  peakCollapse: 0.5,
+  maxAgeSlots: 6_000,
+  maxAttempts: 2,
+  reenterCooldown: 500,
+};
 
-interface FlowTick {
-  slot: number;
-  buy: boolean;
-  sol: number;
-  user: string;
-}
+interface Tick { slot: number; buy: boolean; sol: number; user: string }
 
-interface MintBook {
+interface Book {
   creator: string;
-  bornSlot: number;
+  born: number;
   trades: number;
   buyers: Set<string>;
   buyVol: number;
-  sellVol: number;
   creatorBuy: number;
   creatorSell: number;
-  holders: Map<string, number>; // net tokens per wallet (buys minus sells)
-  flow: FlowTick[];
-  peakPrice: number;
+  netTokens: Map<string, number>;
+  flow: Tick[];
+  peak: number;
   attempts: number;
-  lastExitSlot: number;
-  lastExitWasCut: boolean; // stop/creator/big-sell exits never re-enter
+  exitedAt: number;
+  exitedByCut: boolean;
 }
 
-interface HeldMeta {
-  entrySlot: number;
-  entryPrice: number; // curve price when the probe was decided
-  peakPrice: number;
+interface PositionMeta {
+  enteredAt: number;
+  entryPrice: number;
+  peak: number;
   adds: number;
-  lastAddSlot: number;
+  lastAddAt: number;
 }
 
-const books = new Map<string, MintBook>();
-const held = new Map<string, HeldMeta>();
-const sellInFlight = new Set<string>();
-const buyInFlight = new Set<string>();
-const guardrailBought = new Set<string>();
-const guardrailDone = new Set<string>();
+const books = new Map<string, Book>();
+const metas = new Map<string, PositionMeta>();
+const buying = new Set<string>();
+const selling = new Set<string>();
+const roundTripBought = new Set<string>();
+const roundTripDone = new Set<string>();
 let firstSlot = -1;
 
-function curvePrice(virtualQuote: bigint, virtualToken: bigint): number {
-  return virtualToken > 0n ? Number(virtualQuote) / Number(virtualToken) : 0;
+const priceOf = (vq: bigint, vt: bigint): number => (vt > 0n ? Number(vq) / Number(vt) : 0);
+
+function freshBook(creator: string, slot: number): Book {
+  return {
+    creator, born: slot, trades: 0, buyers: new Set(), buyVol: 0,
+    creatorBuy: 0, creatorSell: 0, netTokens: new Map(), flow: [],
+    peak: 0, attempts: 0, exitedAt: -1, exitedByCut: false,
+  };
 }
 
-function newBook(creator: string, slot: number): MintBook {
-  return {
-    creator,
-    bornSlot: slot,
-    trades: 0,
-    buyers: new Set(),
-    buyVol: 0,
-    sellVol: 0,
-    creatorBuy: 0,
-    creatorSell: 0,
-    holders: new Map(),
-    flow: [],
-    peakPrice: 0,
-    attempts: 0,
-    lastExitSlot: -1,
-    lastExitWasCut: false,
-  };
+function flowStats(book: Book): { buy: number; sell: number; buyers: number } {
+  let buy = 0;
+  let sell = 0;
+  const buyers = new Set<string>();
+  for (const t of book.flow) {
+    if (t.buy) { buy += t.sol; buyers.add(t.user); } else { sell += t.sol; }
+  }
+  return { buy, sell, buyers: buyers.size };
 }
 
 await runBot({
@@ -109,29 +130,24 @@ await runBot({
     const creatorDumped = new Set<string>();
     const whaleSold = new Set<string>();
 
-    // Fills first: clear in-flight flags and track guardrail round trips.
     for (const f of batch.fills) {
-      if (f.side === 'buy') buyInFlight.delete(f.mint);
-      else sellInFlight.delete(f.mint);
+      if (f.side === 'buy') buying.delete(f.mint); else selling.delete(f.mint);
       if (f.status !== 'filled') continue;
-      if (f.side === 'buy' && BigInt(f.quote_lamports) >= 10_000_000n) {
-        guardrailBought.add(f.mint);
-      }
-      if (f.side === 'sell' && guardrailBought.has(f.mint) && !state.positions.has(f.mint)) {
-        guardrailDone.add(f.mint);
+      if (f.side === 'buy' && BigInt(f.quote_lamports) >= 10_000_000n) roundTripBought.add(f.mint);
+      if (f.side === 'sell' && roundTripBought.has(f.mint) && !state.positions.has(f.mint)) {
+        roundTripDone.add(f.mint);
       }
     }
 
-    // Fold this slot's events into the per-mint books.
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        if (!books.has(e.mint)) books.set(e.mint, newBook(e.creator, e.slot));
+        if (!books.has(e.mint)) books.set(e.mint, freshBook(e.creator, e.slot));
         continue;
       }
       if (e.event !== 'TradeEvent') continue;
       let book = books.get(e.mint);
       if (book === undefined) {
-        book = newBook(e.creator, e.slot);
+        book = freshBook(e.creator, e.slot);
         books.set(e.mint, book);
       }
       const sol = Number(BigInt(e.quote_amount)) / 1e9;
@@ -140,25 +156,22 @@ await runBot({
       if (e.is_buy) {
         book.buyVol += sol;
         book.buyers.add(e.user);
-        book.holders.set(e.user, (book.holders.get(e.user) ?? 0) + tokens);
+        book.netTokens.set(e.user, (book.netTokens.get(e.user) ?? 0) + tokens);
         if (e.user === book.creator) book.creatorBuy += sol;
       } else {
-        book.sellVol += sol;
-        book.holders.set(e.user, (book.holders.get(e.user) ?? 0) - tokens);
+        book.netTokens.set(e.user, (book.netTokens.get(e.user) ?? 0) - tokens);
         if (e.user === book.creator) {
           book.creatorSell += sol;
           creatorDumped.add(e.mint);
         }
-        if (sol >= BIG_SELL_SOL) whaleSold.add(e.mint);
+        if (sol >= P.whaleSellSol) whaleSold.add(e.mint);
       }
       book.flow.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user });
-      while (book.flow.length > 0 && book.flow[0].slot < batch.slot - FLOW_SLOTS) {
-        book.flow.shift();
-      }
+      while (book.flow.length > 0 && book.flow[0].slot < batch.slot - P.flowSlots) book.flow.shift();
       const curve = state.curves.get(e.mint);
       if (curve !== undefined) {
-        const p = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-        if (p > book.peakPrice) book.peakPrice = p;
+        const p = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+        if (p > book.peak) book.peak = p;
       }
       touched.add(e.mint);
     }
@@ -167,153 +180,130 @@ await runBot({
     const maxOrders = state.hello.caps.max_orders_per_batch;
     let freeCash = state.freeCashLamports();
 
-    // ---- exits and pyramid adds on held positions ----
+    // Exits first, then pyramid adds into confirmed strength.
     for (const [mint, holding] of state.positions) {
       const curve = state.curves.get(mint);
       if (curve === undefined || curve.complete) continue;
-      const price = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      let meta = held.get(mint);
+      const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      let meta = metas.get(mint);
       if (meta === undefined) {
-        meta = { entrySlot: batch.slot, entryPrice: price, peakPrice: price, adds: 0, lastAddSlot: batch.slot };
-        held.set(mint, meta);
+        meta = { enteredAt: batch.slot, entryPrice: price, peak: price, adds: 0, lastAddAt: batch.slot };
+        metas.set(mint, meta);
       }
-      if (price > meta.peakPrice) meta.peakPrice = price;
+      if (price > meta.peak) meta.peak = price;
       const avgCost = holding.token_amount > 0n
         ? Number(holding.cost_lamports) / Number(holding.token_amount)
         : price;
       const gain = avgCost > 0 ? price / avgCost - 1 : 0;
-      const peakGain = avgCost > 0 ? meta.peakPrice / avgCost - 1 : 0;
-      const age = batch.slot - meta.entrySlot;
+      const peakGain = avgCost > 0 ? meta.peak / avgCost - 1 : 0;
+      const age = batch.slot - meta.enteredAt;
       const book = books.get(mint);
 
-      let cut = false; // a bleed cut: never re-enter this coin
-      let rotate = false; // a confirmation failure: a later second leg may re-enter
+      let cut = false;
+      let rotate = false;
       if (creatorDumped.has(mint) && book !== undefined && book.creatorSell > 0.03) cut = true;
       if (whaleSold.has(mint)) cut = true;
-      if (gain <= -STOP_LOSS) cut = true;
-      const trail = peakGain >= 2 ? TRAIL_TIGHT : TRAIL_WIDE;
-      if (peakGain >= TRAIL_ARM_GAIN && price < meta.peakPrice * (1 - trail)) rotate = true;
-      if (age > CONFIRM_SLOTS && gain < CONFIRM_GAIN) rotate = true;
-      if (age > STALE_SLOTS && gain < STALE_GAIN) rotate = true;
+      if (gain <= -P.stopLoss) cut = true;
+      const trail = peakGain >= P.trailTightGain ? P.trailTight : P.trailWide;
+      if (peakGain >= P.trailArm && price < meta.peak * (1 - trail)) rotate = true;
+      if (age > P.confirmSlots && gain < P.confirmGain) rotate = true;
+      if (age > P.staleSlots && gain < P.staleGain) rotate = true;
 
       if (cut || rotate) {
-        if (!sellInFlight.has(mint) && orders.length < maxOrders) {
+        if (!selling.has(mint) && orders.length < maxOrders) {
           orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 10_000 });
-          sellInFlight.add(mint);
+          selling.add(mint);
           freeCash -= txFee;
           if (book !== undefined) {
-            book.lastExitSlot = batch.slot;
-            book.lastExitWasCut = cut;
+            book.exitedAt = batch.slot;
+            book.exitedByCut = cut;
           }
         }
         continue;
       }
 
-      // Pyramid: only into confirmed strength, one add per cooldown, and
-      // never while the recent flow is net selling into us.
       const step = meta.adds + 1;
       const costSol = Number(holding.cost_lamports) / 1e9;
       if (
-        meta.adds < MAX_ADDS &&
+        meta.adds < P.maxAdds &&
         meta.entryPrice > 0 &&
-        gain >= 0.12 &&
-        price >= meta.peakPrice * 0.85 &&
-        price >= meta.entryPrice * (1 + ADD_TRIGGER * step) &&
-        batch.slot - meta.lastAddSlot >= ADD_COOLDOWN_SLOTS &&
-        costSol < MAX_MINT_COST_SOL &&
-        !buyInFlight.has(mint) &&
-        !sellInFlight.has(mint) &&
-        orders.length < maxOrders
+        price >= meta.peak * 0.85 &&
+        price >= meta.entryPrice * (1 + P.addStep * step) &&
+        batch.slot - meta.lastAddAt >= P.addCooldown &&
+        costSol < P.maxCostSol &&
+        !buying.has(mint) &&
+        !selling.has(mint) &&
+        orders.length < maxOrders &&
+        book !== undefined
       ) {
-        let flowNet = 0;
-        if (book !== undefined) {
-          for (const t of book.flow) flowNet += t.buy ? t.sol : -t.sol;
-        }
-        const wantSol = Math.min(ADD_MAX_SOL, ADD_BASE_SOL + ADD_STEP_SOL * meta.adds, MAX_MINT_COST_SOL - costSol);
+        const flow = flowStats(book);
+        const wantSol = Math.min(
+          P.addCapSol,
+          P.addFirstSol + P.addGrowthSol * meta.adds,
+          P.maxCostSol - costSol,
+        );
         const cap = state.maxBuyLamports(mint);
         const want = BigInt(Math.floor(wantSol * 1e9));
         const amount = cap < want ? cap : want;
-        if (flowNet > 0.02 && amount >= 10_000_000n && freeCash > amount + txFee) {
-          orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
-          buyInFlight.add(mint);
+        if (flow.buy - flow.sell > 0.02 && amount >= 10_000_000n && freeCash > amount + txFee) {
+          orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: P.buySlippageBps });
+          buying.add(mint);
           meta.adds += 1;
-          meta.lastAddSlot = batch.slot;
+          meta.lastAddAt = batch.slot;
           freeCash -= amount + txFee;
         }
       }
     }
-    for (const mint of [...held.keys()]) {
-      if (!state.positions.has(mint) && !buyInFlight.has(mint)) held.delete(mint);
+    for (const mint of [...metas.keys()]) {
+      if (!state.positions.has(mint) && !buying.has(mint)) metas.delete(mint);
     }
 
-    // ---- entries: the probe funnel ----
+    // Entry funnel, widened only when the 20-coin guardrail pace lags.
     let slotsFree = state.hello.caps.max_open_positions - state.committedPositionCount();
     if (slotsFree <= 0 || orders.length >= maxOrders) return orders;
-
-    // Pace governor: 20 guardrail round trips must land inside ~6 hours.
-    // Behind pace, the funnel widens; ahead of it, it stays picky.
     const elapsed = batch.slot - firstSlot;
-    const committed = state.committedPositionCount();
-    const paceTarget = Math.min(26, Math.floor((elapsed / FINAL_SLOTS) * 34));
-    const behind = guardrailDone.size + committed < paceTarget;
-    const reserveMax = behind ? 5 : 3.25;
-    const minFlowBuyers = behind ? 4 : 5;
-    const maxCreatorShare = behind ? 0.35 : 0.25;
+    const paceTarget = Math.min(26, Math.floor((elapsed / P.finalSlots) * 34));
+    const behind = roundTripDone.size + state.committedPositionCount() < paceTarget;
+    const reserveMax = behind ? P.reserveMaxBehind : P.reserveMax;
+    const minFlowBuyers = behind ? P.flowBuyersBehind : P.flowBuyers;
+    const maxCreatorShare = behind ? P.creatorShareBehind : P.creatorShare;
 
-    interface Candidate {
-      mint: string;
-      score: number;
-      amount: bigint;
-      price: number;
-    }
+    interface Candidate { mint: string; score: number; amount: bigint; price: number }
     const candidates: Candidate[] = [];
     for (const mint of touched) {
-      if (state.positions.has(mint) || buyInFlight.has(mint) || sellInFlight.has(mint)) continue;
+      if (state.positions.has(mint) || buying.has(mint) || selling.has(mint)) continue;
       const book = books.get(mint);
       const curve = state.curves.get(mint);
       if (book === undefined || curve === undefined || curve.complete) continue;
-      if (book.attempts >= 2 || book.lastExitWasCut) continue;
-      if (book.lastExitSlot >= 0 && batch.slot - book.lastExitSlot < 500) continue;
-      if (batch.slot - book.bornSlot > 6_000) continue; // young curves only
+      if (book.attempts >= P.maxAttempts || book.exitedByCut) continue;
+      if (book.exitedAt >= 0 && batch.slot - book.exitedAt < P.reenterCooldown) continue;
+      if (batch.slot - book.born > P.maxAgeSlots) continue;
       const reserve = Number(curve.real_quote_reserves) / 1e9;
-      if (reserve < 0.8 || reserve > reserveMax) continue;
-      if (book.trades < 10 || book.buyers.size < 5) continue;
-      // Creator overhang: the creator must not be the market, nor be exiting.
+      if (reserve < P.reserveMin || reserve > reserveMax) continue;
+      if (book.trades < P.minTrades || book.buyers.size < P.minBuyers) continue;
       if (book.buyVol > 0 && book.creatorBuy / book.buyVol > maxCreatorShare) continue;
       if (book.creatorBuy > 0 && book.creatorSell > book.creatorBuy * 0.4) continue;
       if (book.creatorSell > 0.1) continue;
-      // Dispersed ownership: no single wallet dominates net bought supply.
       let netHeld = 0;
       let topHeld = 0;
-      for (const v of book.holders.values()) {
+      for (const v of book.netTokens.values()) {
         if (v > 0) {
           netHeld += v;
           if (v > topHeld) topHeld = v;
         }
       }
-      if (netHeld > 0 && topHeld / netHeld > 0.45) continue;
-      // Recent flow: net buying, buy-dominated, from several wallets.
-      let flowBuy = 0;
-      let flowSell = 0;
-      const flowBuyers = new Set<string>();
-      for (const t of book.flow) {
-        if (t.buy) {
-          flowBuy += t.sol;
-          flowBuyers.add(t.user);
-        } else {
-          flowSell += t.sol;
-        }
-      }
-      if (flowBuyers.size < minFlowBuyers) continue;
-      if (flowBuy - flowSell <= 0) continue;
-      if (flowBuy + flowSell > 0 && flowBuy / (flowBuy + flowSell) < 0.55) continue;
-      const price = curvePrice(curve.virtual_quote_reserves, curve.virtual_token_reserves);
-      if (book.peakPrice > 0 && price < book.peakPrice * 0.5) continue; // already collapsed
+      if (netHeld > 0 && topHeld / netHeld > P.topHolderShare) continue;
+      const flow = flowStats(book);
+      if (flow.buyers < minFlowBuyers) continue;
+      if (flow.buy - flow.sell <= 0) continue;
+      if (flow.buy + flow.sell > 0 && flow.buy / (flow.buy + flow.sell) < P.flowBuyRatio) continue;
+      const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+      if (book.peak > 0 && price < book.peak * P.peakCollapse) continue;
       const cap = state.maxBuyLamports(mint);
-      const want = BigInt(Math.floor(PROBE_SOL * 1e9));
+      const want = BigInt(Math.floor(P.probeSol * 1e9));
       const amount = cap < want ? cap : want;
-      if (amount < BigInt(Math.floor(GUARDRAIL_MIN_SOL * 1e9))) continue;
-      const score = (flowBuy - flowSell) / Math.max(reserve, 0.5) + 0.02 * flowBuyers.size;
+      if (amount < BigInt(Math.floor(P.guardrailMinSol * 1e9))) continue;
+      const score = (flow.buy - flow.sell) / Math.max(reserve, 0.5) + 0.02 * flow.buyers;
       candidates.push({ mint, score, amount, price });
     }
     candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
@@ -322,15 +312,11 @@ await runBot({
       if (freeCash <= c.amount + txFee) break;
       const book = books.get(c.mint);
       if (book !== undefined) book.attempts += 1;
-      held.set(c.mint, {
-        entrySlot: batch.slot,
-        entryPrice: c.price,
-        peakPrice: c.price,
-        adds: 0,
-        lastAddSlot: batch.slot,
+      metas.set(c.mint, {
+        enteredAt: batch.slot, entryPrice: c.price, peak: c.price, adds: 0, lastAddAt: batch.slot,
       });
-      orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
-      buyInFlight.add(c.mint);
+      orders.push({ side: 'buy', mint: c.mint, quote_lamports: c.amount, max_slippage_bps: P.buySlippageBps });
+      buying.add(c.mint);
       freeCash -= c.amount + txFee;
       slotsFree -= 1;
     }
